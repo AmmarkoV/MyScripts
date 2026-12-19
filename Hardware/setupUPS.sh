@@ -4,7 +4,9 @@
 #
 # Uses nutdrv_qx with no subdriver override (auto-detect works on NUT 2.8.1).
 # Sets up standalone mode: driver + upsd + upsmon on this machine, so the PC
-# shuts down cleanly when the UPS reports low battery (status OB LB).
+# shuts down cleanly after 5 minutes on battery (upssched timer), or earlier
+# if the UPS reports low battery (status OB LB). upsNotify.sh shows a desktop
+# notification every minute while on battery.
 #
 # Safe to re-run: the ups.conf entry is only added if missing, and the
 # upsd.users / upsmon.conf blocks are replaced between marker lines.
@@ -15,6 +17,7 @@ set -e
 
 UPS_NAME="myups"
 MON_USER="upsmon"
+SHUTDOWN_AFTER=300   # seconds on battery before shutdown; keep in sync with upsNotify.sh
 BEGIN="# BEGIN setupUPS.sh"
 END="# END setupUPS.sh"
 
@@ -36,7 +39,7 @@ sudo sed -i 's/^MODE=.*/MODE=standalone/' /etc/nut/nut.conf
 #==============================================
 # ups.conf: driver entry
 #==============================================
-if sudo grep -q "^\[$UPS_NAME\]" /etc/nut/ups.conf; then
+if sudo grep -q "^[[:space:]]*\[$UPS_NAME\]" /etc/nut/ups.conf; then
   echo "ups.conf already has [$UPS_NAME], leaving it alone."
 else
   sudo tee -a /etc/nut/ups.conf >/dev/null <<EOF
@@ -76,8 +79,56 @@ EOF
 sudo tee -a /etc/nut/upsmon.conf >/dev/null <<EOF
 $BEGIN
 MONITOR $UPS_NAME@localhost 1 $MON_USER $PASS primary
+NOTIFYCMD /sbin/upssched
+NOTIFYFLAG ONBATT SYSLOG+WALL+EXEC
+NOTIFYFLAG ONLINE SYSLOG+WALL+EXEC
 $END
 EOF
+
+#==============================================
+# upssched: shut down after SHUTDOWN_AFTER seconds on battery
+#==============================================
+# The stock upssched.conf has only comments plus a CMDSCRIPT line, so it is
+# replaced whole (original kept once as upssched.conf.orig).
+[ -e /etc/nut/upssched.conf.orig ] || sudo cp -p /etc/nut/upssched.conf /etc/nut/upssched.conf.orig
+
+sudo tee /etc/nut/upssched.conf >/dev/null <<EOF
+# Written by setupUPS.sh
+CMDSCRIPT /etc/nut/upssched-cmd
+PIPEFN /run/nut/upssched.pipe
+LOCKFN /run/nut/upssched.lock
+
+AT ONBATT * START-TIMER onbatt-shutdown $SHUTDOWN_AFTER
+AT ONLINE * CANCEL-TIMER onbatt-shutdown
+EOF
+
+sudo tee /etc/nut/upssched-cmd >/dev/null <<'EOF'
+#!/bin/sh
+# Written by setupUPS.sh. Called by upssched (as user nut) when a timer fires.
+case "$1" in
+  onbatt-shutdown)
+    logger -t upssched-cmd "On battery too long, forcing shutdown"
+    /sbin/upsmon -c fsd
+    ;;
+esac
+EOF
+sudo chown root:nut /etc/nut/upssched.conf /etc/nut/upssched-cmd
+sudo chmod 640 /etc/nut/upssched.conf
+sudo chmod 750 /etc/nut/upssched-cmd
+
+#==============================================
+# Desktop warnings (notify-send) via user autostart
+#==============================================
+NOTIFY_SCRIPT="$(dirname "$(readlink -f "$0")")/upsNotify.sh"
+mkdir -p "$HOME/.config/autostart"
+cat > "$HOME/.config/autostart/upsNotify.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=UPS notifications
+Exec=$NOTIFY_SCRIPT
+X-LXQt-Need-Tray=false
+EOF
+pgrep -f "$NOTIFY_SCRIPT" >/dev/null || setsid "$NOTIFY_SCRIPT" >/dev/null 2>&1 &
 
 #==============================================
 # Services
